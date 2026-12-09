@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebGL 아나글리프(Anaglyph) 3D 입체 렌더링</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #panel {
+    position: fixed; top: 10px; left: 10px; width: 280px; max-height: calc(100% - 20px); overflow-y: auto;
+    box-sizing: border-box; padding: 12px 14px; border-radius: 10px;
+    background: rgba(20, 24, 32, 0.84); color: #e8eaee; font: 13px/1.45 "Segoe UI", "Malgun Gothic", sans-serif;
+  }
+  #panel h1 { font-size: 15px; margin: 0 0 8px; }
+  #panel h2 { font-size: 12px; margin: 12px 0 4px; color: #8fb4ff; font-weight: 600; }
+  #panel label { display: block; margin: 3px 0; }
+  #panel input[type="range"] { width: 100%; margin: 2px 0 4px; }
+  #panel select { width: 100%; margin: 2px 0 4px; }
+  #panel .val { color: #8fb4ff; font-weight: 600; }
+  #panel button { margin-top: 8px; padding: 4px 10px; }
+  #info { margin-top: 10px; padding-top: 8px; border-top: 1px solid #3a4150; font-size: 12px; color: #b9c0cc; white-space: pre-line; }
+  #hint { margin-top: 6px; font-size: 11px; color: #8a92a0; }
+</style>
+</head>
+<body>
+<canvas id="gl-canvas"></canvas>
+
+<div id="panel">
+  <h1>아나글리프 3D (WebGL)</h1>
+
+  <h2>보기 방식</h2>
+  <label><input type="radio" name="view" id="modeAna" checked> 아나글리프 (빨강-청록 안경)</label>
+  <label><input type="radio" name="view" id="modeSbs"> 좌우 나란히 (왼쪽 눈 | 오른쪽 눈)</label>
+  <label><input type="radio" name="view" id="modeLeft"> 왼쪽 눈만</label>
+  <label><input type="radio" name="view" id="modeRight"> 오른쪽 눈만</label>
+  <label><input type="radio" name="view" id="modeMono"> 일반 (입체 끔)</label>
+  <label>합성 방식</label>
+  <select id="compose">
+    <option value="mask">기본 컬러 (colorMask)</option>
+    <option value="color">기본 컬러 (합성 셰이더)</option>
+    <option value="gray">흑백</option>
+    <option value="half">반컬러</option>
+    <option value="dubois">색상 보정 (Dubois)</option>
+  </select>
+  <label><input type="checkbox" id="swapEyes"> 좌우 눈 바꾸기</label>
+
+  <h2>스테레오 카메라</h2>
+  <label><input type="radio" name="meth" id="methOff" checked> off-axis (비대칭 절두체)</label>
+  <label><input type="radio" name="meth" id="methToe"> toe-in (카메라 회전)</label>
+  <label>눈 간격(IPD): <span class="val" id="ipdVal">0.20</span></label>
+  <input type="range" id="ipd" min="0" max="1" step="0.01" value="0.20">
+  <label><input type="checkbox" id="convAuto" checked> 수렴 거리를 시점 거리에 맞춤</label>
+  <label>수렴 거리: <span class="val" id="convVal">10.0</span></label>
+  <input type="range" id="conv" min="3" max="30" step="0.1" value="10" disabled>
+  <label>시야각(fov): <span class="val" id="fovVal">45</span>°</label>
+  <input type="range" id="fov" min="20" max="80" step="1" value="45">
+
+  <h2>장면</h2>
+  <label><input type="checkbox" id="autoRot"> 자동 회전</label>
+  <label><input type="checkbox" id="showPlane" checked> 수렴면 표시 (흰색 사각형)</label>
+  <button id="resetBtn">시점 초기화</button>
+
+  <div id="info"></div>
+  <div id="hint">마우스 드래그: 시점 회전 / 휠: 확대·축소</div>
+</div>
+
+<script>
+"use strict";
+
+// =====================================================================
+// 0. 상수
+// =====================================================================
+const DEG = Math.PI / 180;
+const NEAR = 0.1, FAR = 200;
+
+// =====================================================================
+// 1. 행렬/벡터 유틸리티 (외부 라이브러리 없이 직접 구현, 열 우선 4x4 행렬)
+// =====================================================================
+function mat4Mul(a, b) {                  // a * b (b가 먼저 적용된다)
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++)
+    for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+  return o;
+}
+function translate(x, y, z) {
+  return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, x,y,z,1]);
+}
+function rotateY(t) {
+  const c = Math.cos(t), s = Math.sin(t);
+  return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);
+}
+// 대칭 원근 투영
+function perspective(fovy, aspect, near, far) {
+  const f = 1 / Math.tan(fovy / 2);
+  return new Float32Array([
+    f / aspect, 0, 0, 0,
+    0, f, 0, 0,
+    0, 0, (far + near) / (near - far), -1,
+    0, 0, 2 * far * near / (near - far), 0
+  ]);
+}
+// 비대칭 원근 투영 (glFrustum과 같은 정의): near 평면의 창 [l, r] x [b, t]
+function frustum(l, r, b, t, n, f) {
+  return new Float32Array([
+    2 * n / (r - l), 0, 0, 0,
+    0, 2 * n / (t - b), 0, 0,
+    (r + l) / (r - l), (t + b) / (t - b), -(f + n) / (f - n), -1,
+    0, 0, -2 * f * n / (f - n), 0
+  ]);
+}
+function vadd(a, b) { return [a[0]+b[0], a[1]+b[1], a[2]+b[2]]; }
+function vsub(a, b) { return [a[0]-b[0], a[1]-b[1], a[2]-b[2]]; }
+function vscale(a, s) { return [a[0]*s, a[1]*s, a[2]*s]; }
+function vcross(a, b) { return [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]; }
+function vdot(a, b) { return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]; }
+function vnorm(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0]/l, a[1]/l, a[2]/l]; }
+function lookAt(eye, at, up) {
+  const z = vnorm(vsub(eye, at));
+  const x = vnorm(vcross(up, z));
+  const y = vcross(z, x);
+  return new Float32Array([
+    x[0], y[0], z[0], 0,
+    x[1], y[1], z[1], 0,
+    x[2], y[2], z[2], 0,
+    -vdot(x, eye), -vdot(y, eye), -vdot(z, eye), 1
+  ]);
+}
+// 점 p를 행렬 m(열 우선)으로 변환하여 NDC x좌표를 구한다 (시차 계산용)
+function ndcX(m, p) {
+  const x = m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12];
+  const w = m[3]*p[0] + m[7]*p[1] + m[11]*p[2] + m[15];
+  return x / w;
+}
+// 행 우선으로 쓴 3x3 행렬을 WebGL용(열 우선) 배열로 바꾼다
+function m3(rows) {
+  return new Float32Array([rows[0][0], rows[1][0], rows[2][0], rows[0][1], rows[1][1], rows[2][1], rows[0][2], rows[1][2], rows[2][2]]);
+}
+
+// =====================================================================
+// 2. 셰이더
+// =====================================================================
+// ---- 장면 셰이더: 월드 좌표계의 평행 광원으로 확산 조명(Lambert)을 계산한다.
+//      조명이 눈(좌/우)에 따라 달라지면 안 되므로 광원 방향을 월드 좌표계에 고정한다. ----
+const SCENE_VS = `
+attribute vec3 aPos;
+attribute vec3 aNor;
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+uniform mat3 uNormalMat;
+varying vec3 vN;
+void main() {
+  vN = uNormalMat * aNor;
+  gl_Position = uViewProj * uModel * vec4(aPos, 1.0);
+}
+`;
+const SCENE_FS = `
+precision mediump float;
+uniform vec3 uColor;
+uniform vec3 uLightDir;
+uniform float uAmbient;
+uniform float uUnlit;
+varying vec3 vN;
+void main() {
+  if (uUnlit > 0.5) { gl_FragColor = vec4(uColor, 1.0); return; }
+  float d = max(dot(normalize(vN), normalize(uLightDir)), 0.0);
+  gl_FragColor = vec4(uColor * (uAmbient + (1.0 - uAmbient) * d), 1.0);
+}
+`;
+// ---- 합성 셰이더: 좌/우 눈 영상(텍스처)을 3x3 색상 행렬로 섞어 아나글리프를 만든다.
+//      out = ML * 왼쪽 눈 색 + MR * 오른쪽 눈 색 ----
+const COMP_VS = `
+attribute vec2 aPos;
+varying vec2 vUV;
+void main() {
+  vUV = aPos * 0.5 + 0.5;
+  gl_Position = vec4(aPos, 0.0, 1.0);
+}
+`;
+const COMP_FS = `
+precision mediump float;
+uniform sampler2D uL;
+uniform sampler2D uR;
+uniform mat3 uML;
+uniform mat3 uMR;
+varying vec2 vUV;
+void main() {
+  vec3 l = texture2D(uL, vUV).rgb;
+  vec3 r = texture2D(uR, vUV).rgb;
+  gl_FragColor = vec4(clamp(uML * l + uMR * r, 0.0, 1.0), 1.0);
+}
+`;
+
+// 합성 방식별 색상 행렬 (빨강-청록 안경: 왼쪽 눈은 빨강 필터, 오른쪽 눈은 청록 필터)
+const GRAY = [0.299, 0.587, 0.114];                  // 밝기(휘도) 계수
+const COMPOSE = {
+  color:  { L: [[1,0,0],[0,0,0],[0,0,0]],            R: [[0,0,0],[0,1,0],[0,0,1]] },
+  gray:   { L: [GRAY,[0,0,0],[0,0,0]],               R: [[0,0,0],GRAY,GRAY] },
+  half:   { L: [GRAY,[0,0,0],[0,0,0]],               R: [[0,0,0],[0,1,0],[0,0,1]] },
+  // Dubois(2001)의 최소제곱 방식 계수: 필터와 모니터 특성을 고려해 색 왜곡과 고스팅을 줄인다
+  dubois: { L: [[0.437,0.449,0.164],[-0.062,-0.062,-0.024],[-0.048,-0.050,-0.017]],
+            R: [[-0.011,-0.032,-0.007],[0.377,0.761,0.009],[-0.026,-0.093,1.234]] }
+};
+
+// =====================================================================
+// 3. WebGL 초기화
+// =====================================================================
+const canvas = document.getElementById("gl-canvas");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: false }) || canvas.getContext("experimental-webgl");
+const infoEl = document.getElementById("info");
+if (!gl) {
+  infoEl.textContent = "이 브라우저는 WebGL을 지원하지 않습니다.";
+  throw new Error("WebGL not supported");
+}
+function compile(type, src) {
+  const sh = gl.createShader(type);
+  gl.shaderSource(sh, src);
+  gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+    const log = gl.getShaderInfoLog(sh);
+    infoEl.textContent = "셰이더 컴파일 오류: " + log;
+    throw new Error(log);
+  }
+  return sh;
+}
+function makeProgram(vs, fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const log = gl.getProgramInfoLog(p);
+    infoEl.textContent = "프로그램 링크 오류: " + log;
+    throw new Error(log);
+  }
+  return p;
+}
+function uniformsOf(prog, names) {
+  const o = {};
+  for (const n of names) o[n] = gl.getUniformLocation(prog, n);
+  return o;
+}
+const sceneProg = makeProgram(SCENE_VS, SCENE_FS);
+const compProg = makeProgram(COMP_VS, COMP_FS);
+const SU = uniformsOf(sceneProg, ["uModel", "uViewProj", "uNormalMat", "uColor", "uLightDir", "uAmbient", "uUnlit"]);
+const S_POS = gl.getAttribLocation(sceneProg, "aPos");
+const S_NOR = gl.getAttribLocation(sceneProg, "aNor");
+const CU = uniformsOf(compProg, ["uL", "uR", "uML", "uMR"]);
+const C_POS = gl.getAttribLocation(compProg, "aPos");
+
+// =====================================================================
+// 4. 장면 구성: 메시 생성 (정점 위치 + 법선, 정점당 float 6개)
+// =====================================================================
+function makeMesh(verts, idx) {
+  const vbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(verts), gl.STATIC_DRAW);
+  const ibo = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(idx), gl.STATIC_DRAW);
+  return { vbo, ibo, count: idx.length };
+}
+// 직육면체 (w x h x d), 밑면 중심이 원점
+function boxMesh(w, h, d) {
+  const x = w / 2, z = d / 2;
+  const faces = [   // [법선], 네 꼭짓점 (바깥에서 볼 때 반시계 방향)
+    [[0,0,1],  [[-x,0,z],[x,0,z],[x,h,z],[-x,h,z]]],
+    [[0,0,-1], [[x,0,-z],[-x,0,-z],[-x,h,-z],[x,h,-z]]],
+    [[1,0,0],  [[x,0,z],[x,0,-z],[x,h,-z],[x,h,z]]],
+    [[-1,0,0], [[-x,0,-z],[-x,0,z],[-x,h,z],[-x,h,-z]]],
+    [[0,1,0],  [[-x,h,z],[x,h,z],[x,h,-z],[-x,h,-z]]],
+    [[0,-1,0], [[-x,0,-z],[x,0,-z],[x,0,z],[-x,0,z]]]
+  ];
+  const v = [], idx = [];
+  faces.forEach((f, i) => {
+    f[1].forEach(p => v.push(p[0], p[1], p[2], f[0][0], f[0][1], f[0][2]));
+    const b = i * 4;
+    idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  });
+  return makeMesh(v, idx);
+}
+// 구 (반지름 r), 중심이 원점
+function sphereMesh(r, nLat, nLon) {
+  const v = [], idx = [];
+  for (let i = 0; i <= nLat; i++) {
+    const th = Math.PI * i / nLat;
+    for (let j = 0; j <= nLon; j++) {
+      const ph = 2 * Math.PI * j / nLon;
+      const n = [Math.sin(th) * Math.cos(ph), Math.cos(th), Math.sin(th) * Math.sin(ph)];
+      v.push(n[0] * r, n[1] * r, n[2] * r, n[0], n[1], n[2]);
+    }
+  }
+  for (let i = 0; i < nLat; i++)
+    for (let j = 0; j < nLon; j++) {
+      const a = i * (nLon + 1) + j, b = a + 1, c = a + nLon + 1, d = c + 1;
+      idx.push(a, b, c, b, d, c);
+    }
+  return makeMesh(v, idx);
+}
+// 원기둥 (반지름 r, 높이 h), 밑면 중심이 원점
+function cylinderMesh(r, h, n) {
+  const v = [], idx = [];
+  for (let j = 0; j <= n; j++) {                       // 옆면
+    const ph = 2 * Math.PI * j / n, c = Math.cos(ph), s = Math.sin(ph);
+    v.push(r * c, 0, r * s, c, 0, s,  r * c, h, r * s, c, 0, s);
+  }
+  for (let j = 0; j < n; j++) {
+    const a = j * 2, b = a + 1, c = a + 2, d = a + 3;
+    idx.push(a, b, c, b, d, c);
+  }
+  const top = v.length / 6;                            // 윗면
+  v.push(0, h, 0, 0, 1, 0);
+  for (let j = 0; j <= n; j++) {
+    const ph = 2 * Math.PI * j / n;
+    v.push(r * Math.cos(ph), h, r * Math.sin(ph), 0, 1, 0);
+  }
+  for (let j = 0; j < n; j++) idx.push(top, top + 2 + j, top + 1 + j);
+  return makeMesh(v, idx);
+}
+// 선분 목록(바닥 격자)
+function lineBuffer(points, usage) {
+  const buf = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(points), usage);
+  return buf;
+}
+
+const meshes = {
+  cube: boxMesh(1.2, 1.2, 1.2),
+  sphere: sphereMesh(1.0, 24, 36),
+  column: cylinderMesh(0.45, 3.2, 28)
+};
+// 물체 배치: 수렴 거리(기본 10)보다 가까운 물체와 먼 물체를 고르게 둔다.
+// 색은 채도가 낮은 파스텔 계열(빨강, 청록 계열은 한쪽 눈에서 사라지기 쉽다).
+const objects = [
+  { mesh: "sphere", pos: [0, 1.0, 0],       color: [0.88, 0.88, 0.90] },   // 수렴면 부근
+  { mesh: "cube",   pos: [-1.6, 0, 6.0],    color: [0.86, 0.80, 0.66], spin: 1 },   // 가장 가까움
+  { mesh: "cube",   pos: [2.4, 0, 3.2],     color: [0.70, 0.80, 0.72], spin: -1 },
+  { mesh: "cube",   pos: [-3.2, 0, -2.5],   color: [0.80, 0.76, 0.82], spin: 1 },
+  { mesh: "cube",   pos: [3.0, 0, -5.0],    color: [0.74, 0.77, 0.86], spin: -1 },
+  { mesh: "cube",   pos: [0.0, 0, -9.0],    color: [0.86, 0.82, 0.70], spin: 1 },   // 가장 멈
+  { mesh: "column", pos: [-5.0, 0, 1.0],    color: [0.80, 0.74, 0.68] },
+  { mesh: "column", pos: [5.2, 0, -1.5],    color: [0.76, 0.78, 0.72] },
+  { mesh: "column", pos: [-6.5, 0, -6.0],   color: [0.80, 0.74, 0.68] },
+  { mesh: "column", pos: [6.8, 0, -8.5],    color: [0.76, 0.78, 0.72] }
+];
+// 바닥 격자 (깊이 단서를 주기 위한 선)
+const gridPts = [];
+for (let x = -14; x <= 14; x++) gridPts.push(x, 0, -24,  x, 0, 12);
+for (let z = -24; z <= 12; z++) gridPts.push(-14, 0, z,  14, 0, z);
+const gridBuf = lineBuffer(gridPts, gl.STATIC_DRAW);
+const gridCount = gridPts.length / 3;
+const planeBuf = lineBuffer(new Array(12).fill(0), gl.DYNAMIC_DRAW);   // 수렴면 사각형(매 프레임 갱신)
+
+// =====================================================================
+// 5. 좌/우 눈 영상을 담는 프레임버퍼 (합성 셰이더 방식에서 사용)
+// =====================================================================
+function makeTarget() {
+  const tex = gl.createTexture();
+  const fb = gl.createFramebuffer();
+  const rb = gl.createRenderbuffer();
+  return { tex, fb, rb, w: 0, h: 0 };
+}
+function resizeTarget(t, w, h) {
+  if (t.w === w && t.h === h) return;
+  t.w = w; t.h = h;
+  gl.bindTexture(gl.TEXTURE_2D, t.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.bindRenderbuffer(gl.RENDERBUFFER, t.rb);
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, w, h);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, t.rb);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+}
+const targetL = makeTarget(), targetR = makeTarget();
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+
+// =====================================================================
+// 6. 사용자 인터페이스와 카메라
+// =====================================================================
+const $ = (id) => document.getElementById(id);
+const ui = {
+  modeAna: $("modeAna"), modeSbs: $("modeSbs"), modeLeft: $("modeLeft"), modeRight: $("modeRight"), modeMono: $("modeMono"),
+  compose: $("compose"), swapEyes: $("swapEyes"),
+  methOff: $("methOff"), methToe: $("methToe"),
+  ipd: $("ipd"), ipdVal: $("ipdVal"), convAuto: $("convAuto"), conv: $("conv"), convVal: $("convVal"),
+  fov: $("fov"), fovVal: $("fovVal"),
+  autoRot: $("autoRot"), showPlane: $("showPlane"), resetBtn: $("resetBtn")
+};
+const CAM_DEFAULT = { az: 0.0, el: 14 * DEG, dist: 10 };
+const cam = { az: CAM_DEFAULT.az, el: CAM_DEFAULT.el, dist: CAM_DEFAULT.dist };
+const TARGET = [0, 1.0, 0];                 // 카메라가 둘레를 도는 중심점
+
+ui.ipd.addEventListener("input", () => { ui.ipdVal.textContent = Number(ui.ipd.value).toFixed(2); });
+ui.conv.addEventListener("input", () => { ui.convVal.textContent = Number(ui.conv.value).toFixed(1); });
+ui.fov.addEventListener("input", () => { ui.fovVal.textContent = ui.fov.value; });
+ui.convAuto.addEventListener("change", () => { ui.conv.disabled = ui.convAuto.checked; });
+ui.resetBtn.addEventListener("click", () => { cam.az = CAM_DEFAULT.az; cam.el = CAM_DEFAULT.el; cam.dist = CAM_DEFAULT.dist; });
+
+let dragging = false, lastX = 0, lastY = 0;
+canvas.addEventListener("pointerdown", (e) => {
+  dragging = true; lastX = e.clientX; lastY = e.clientY; canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  cam.az -= (e.clientX - lastX) * 0.005;
+  cam.el += (e.clientY - lastY) * 0.005;
+  cam.el = Math.max(-5 * DEG, Math.min(85 * DEG, cam.el));
+  lastX = e.clientX; lastY = e.clientY;
+});
+canvas.addEventListener("pointerup", () => { dragging = false; });
+canvas.addEventListener("pointercancel", () => { dragging = false; });
+canvas.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  cam.dist = Math.max(4, Math.min(30, cam.dist * Math.exp(e.deltaY * 0.001)));
+}, { passive: false });
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(2, Math.floor(canvas.clientWidth * dpr));
+  const h = Math.max(2, Math.floor(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+// =====================================================================
+// 7. 스테레오 카메라 계산 (이 프로젝트의 핵심)
+//    - 가운데 카메라(C)에서 오른쪽 방향 벡터 R을 구하고, 왼쪽/오른쪽 눈을 R 방향으로 IPD/2씩 벌린다.
+//    - toe-in : 두 눈이 수렴점(C + F * 수렴거리)을 향해 회전한다. 투영은 대칭 원근 투영.
+//    - off-axis: 두 눈의 시선은 평행하고, near 평면의 절두체를 (IPD/2) * near / 수렴거리 만큼
+//                좌우로 이동시킨다. (왼쪽 눈은 +, 오른쪽 눈은 - 방향)
+// =====================================================================
+function cameraFrame() {
+  const C = [
+    TARGET[0] + cam.dist * Math.cos(cam.el) * Math.sin(cam.az),
+    TARGET[1] + cam.dist * Math.sin(cam.el),
+    TARGET[2] + cam.dist * Math.cos(cam.el) * Math.cos(cam.az)
+  ];
+  const F = vnorm(vsub(TARGET, C));                    // 앞쪽 방향
+  const R = vnorm(vcross(F, [0, 1, 0]));               // 오른쪽 방향
+  return { C, F, R };
+}
+// side: -1 = 왼쪽 눈, +1 = 오른쪽 눈, 0 = 가운데(일반)
+function eyeCamera(frame, side, aspect, p) {
+  const eye = vadd(frame.C, vscale(frame.R, side * p.ipd / 2));
+  const halfH = NEAR * Math.tan(p.fov / 2), halfW = halfH * aspect;
+  if (p.toeIn || side === 0) {
+    const at = vadd(frame.C, vscale(frame.F, p.conv));          // 두 눈이 같은 수렴점을 바라본다
+    return { view: lookAt(eye, at, [0, 1, 0]), proj: perspective(p.fov, aspect, NEAR, FAR), eye };
+  }
+  const shift = -side * (p.ipd / 2) * NEAR / p.conv;             // 절두체 이동량 (near 평면 기준)
+  return { view: lookAt(eye, vadd(eye, frame.F), [0, 1, 0]),
+           proj: frustum(-halfW + shift, halfW + shift, -halfH, halfH, NEAR, FAR), eye };
+}
+
+// =====================================================================
+// 8. 장면 그리기
+// =====================================================================
+let spinAngle = 0;
+const LIGHT_DIR = [0.45, 0.85, 0.55];
+function setAttribs(stride, hasNormal) {
+  gl.enableVertexAttribArray(S_POS);
+  gl.vertexAttribPointer(S_POS, 3, gl.FLOAT, false, stride, 0);
+  if (hasNormal) {
+    gl.enableVertexAttribArray(S_NOR);
+    gl.vertexAttribPointer(S_NOR, 3, gl.FLOAT, false, stride, 12);
+  } else {
+    gl.disableVertexAttribArray(S_NOR);
+  }
+}
+let drawCalls = 0;
+function drawScene(cm, frame, aspect, p) {
+  gl.useProgram(sceneProg);
+  gl.enable(gl.DEPTH_TEST);
+  gl.enable(gl.CULL_FACE);
+  gl.cullFace(gl.BACK);
+  const viewProj = mat4Mul(cm.proj, cm.view);
+  gl.uniformMatrix4fv(SU.uViewProj, false, viewProj);
+  gl.uniform3fv(SU.uLightDir, LIGHT_DIR);
+  gl.uniform1f(SU.uAmbient, 0.38);
+
+  // (1) 물체들
+  gl.uniform1f(SU.uUnlit, 0.0);
+  for (const o of objects) {
+    const m = meshes[o.mesh];
+    const a = o.spin ? o.spin * spinAngle : 0;
+    const model = mat4Mul(translate(o.pos[0], o.pos[1], o.pos[2]), rotateY(a));
+    const c = Math.cos(a), s = Math.sin(a);                      // 회전만 있으므로 법선 행렬 = 회전 부분
+    gl.uniformMatrix4fv(SU.uModel, false, model);
+    gl.uniformMatrix3fv(SU.uNormalMat, false, new Float32Array([c,0,-s, 0,1,0, s,0,c]));
+    gl.uniform3fv(SU.uColor, o.color);
+    gl.bindBuffer(gl.ARRAY_BUFFER, m.vbo);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, m.ibo);
+    setAttribs(24, true);
+    gl.drawElements(gl.TRIANGLES, m.count, gl.UNSIGNED_SHORT, 0);
+    drawCalls++;
+  }
+  // (2) 바닥 격자와 수렴면 (조명 없이 단색 선)
+  gl.disable(gl.CULL_FACE);
+  gl.uniform1f(SU.uUnlit, 1.0);
+  const ident = new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  gl.uniformMatrix4fv(SU.uModel, false, ident);
+  gl.uniformMatrix3fv(SU.uNormalMat, false, new Float32Array([1,0,0, 0,1,0, 0,0,1]));
+  gl.uniform3fv(SU.uColor, [0.42, 0.42, 0.45]);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gridBuf);
+  setAttribs(12, false);
+  gl.drawArrays(gl.LINES, 0, gridCount);
+  drawCalls++;
+
+  if (ui.showPlane.checked) {
+    // 수렴면: 가운데 카메라 앞 conv 거리에 놓인, 시선에 수직인 사각형 (시차 0인 평면)
+    const hh = p.conv * Math.tan(p.fov / 2) * 0.8, hw = hh * aspect;
+    const ctr = vadd(frame.C, vscale(frame.F, p.conv));
+    const up = vcross(frame.R, frame.F);
+    const P = (sx, sy) => vadd(ctr, vadd(vscale(frame.R, sx * hw), vscale(up, sy * hh)));
+    const q = [P(-1,-1), P(1,-1), P(1,1), P(-1,1)];
+    const pts = [];
+    q.forEach(v => pts.push(v[0], v[1], v[2]));
+    gl.bindBuffer(gl.ARRAY_BUFFER, planeBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pts), gl.DYNAMIC_DRAW);
+    setAttribs(12, false);
+    gl.uniform3fv(SU.uColor, [1.0, 1.0, 1.0]);
+    gl.drawArrays(gl.LINE_LOOP, 0, 4);
+    drawCalls++;
+  }
+}
+
+// 한 눈의 영상을 지금 바인딩된 프레임버퍼에 그린다 (viewport는 호출한 쪽에서 설정)
+function renderEye(side, frame, aspect, p, clearColor) {
+  if (clearColor) { gl.clearColor(0.05, 0.05, 0.07, 1.0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); }
+  else gl.clear(gl.DEPTH_BUFFER_BIT);
+  drawScene(eyeCamera(frame, side, aspect, p), frame, aspect, p);
+}
+
+// =====================================================================
+// 9. 매 프레임 실행
+// =====================================================================
+let lastTime = 0, fpsTimer = 0, fpsCount = 0, fps = 0;
+
+// 물체 중심점의 시차(오른쪽 눈 NDC x - 왼쪽 눈 NDC x)를 화면 너비 대비 %로 구한다.
+// 음수 = 화면보다 앞(튀어나옴), 0 = 화면 위(수렴면), 양수 = 화면 뒤(들어감)
+function parallaxPercent(frame, aspect, p, pos) {
+  const L = eyeCamera(frame, -1, aspect, p), R = eyeCamera(frame, +1, aspect, p);
+  const xl = ndcX(mat4Mul(L.proj, L.view), pos), xr = ndcX(mat4Mul(R.proj, R.view), pos);
+  return (xr - xl) / 2 * 100;
+}
+
+function drawFrame(now) {
+  const dt = lastTime ? Math.min((now - lastTime) / 1000, 0.1) : 0;
+  lastTime = now;
+  if (ui.autoRot.checked) cam.az += 12 * DEG * dt;
+  spinAngle += 25 * DEG * dt;
+  drawCalls = 0;
+
+  resizeCanvas();
+  const W = canvas.width, H = canvas.height;
+  const frame = cameraFrame();
+  const swap = ui.swapEyes.checked ? -1 : 1;                       // 좌우 눈 바꾸기: 두 눈의 위치를 서로 바꾼다
+  const base = {
+    ipd: Number(ui.ipd.value), fov: Number(ui.fov.value) * DEG,
+    conv: ui.convAuto.checked ? cam.dist : Number(ui.conv.value),
+    toeIn: ui.methToe.checked
+  };
+  if (ui.convAuto.checked) { ui.conv.value = cam.dist.toFixed(1); ui.convVal.textContent = cam.dist.toFixed(1); }
+
+  const mode = ui.modeSbs.checked ? "sbs" : ui.modeLeft.checked ? "left" : ui.modeRight.checked ? "right"
+             : ui.modeMono.checked ? "mono" : "ana";
+  const L = -1 * swap, Rr = 1 * swap;                              // 왼쪽/오른쪽 영상을 만들 눈의 위치
+  let aspect = W / H;
+
+  gl.disable(gl.BLEND);
+  if (mode === "mono") {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    renderEye(0, frame, aspect, base, true);
+  } else if (mode === "left" || mode === "right") {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    renderEye(mode === "left" ? L : Rr, frame, aspect, base, true);
+  } else if (mode === "sbs") {
+    // 화면 절반에 한 눈씩 그린다. (장면이 잘리지 않도록 가로로 절반 폭으로 압축하는 half side-by-side 방식)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.clearColor(0.05, 0.05, 0.07, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.viewport(0, 0, Math.floor(W / 2), H); gl.scissor(0, 0, Math.floor(W / 2), H);
+    renderEye(L, frame, aspect, base, false);
+    gl.viewport(Math.floor(W / 2), 0, W - Math.floor(W / 2), H); gl.scissor(Math.floor(W / 2), 0, W - Math.floor(W / 2), H);
+    renderEye(Rr, frame, aspect, base, false);
+    gl.disable(gl.SCISSOR_TEST);
+  } else if (ui.compose.value === "mask") {
+    // 방식 1: colorMask. 왼쪽 눈 영상은 빨강 채널에만, 오른쪽 눈 영상은 초록+파랑(청록) 채널에만 기록한다.
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0.05, 0.05, 0.07, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.colorMask(true, false, false, true);
+    renderEye(L, frame, aspect, base, false);
+    gl.colorMask(false, true, true, true);
+    renderEye(Rr, frame, aspect, base, false);
+    gl.colorMask(true, true, true, true);
+  } else {
+    // 방식 2: 좌/우 눈 영상을 각각 텍스처에 그린 뒤, 합성 셰이더에서 색상 행렬로 섞는다.
+    resizeTarget(targetL, W, H); resizeTarget(targetR, W, H);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetL.fb); gl.viewport(0, 0, W, H);
+    renderEye(L, frame, aspect, base, true);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetR.fb); gl.viewport(0, 0, W, H);
+    renderEye(Rr, frame, aspect, base, true);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, W, H);
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(compProg);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, targetL.tex); gl.uniform1i(CU.uL, 0);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, targetR.tex); gl.uniform1i(CU.uR, 1);
+    const mats = COMPOSE[ui.compose.value] || COMPOSE.color;
+    gl.uniformMatrix3fv(CU.uML, false, m3(mats.L));
+    gl.uniformMatrix3fv(CU.uMR, false, m3(mats.R));
+    gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+    gl.enableVertexAttribArray(C_POS);
+    gl.vertexAttribPointer(C_POS, 2, gl.FLOAT, false, 0, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disableVertexAttribArray(C_POS);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  // ---- 정보 표시: 가장 가까운 물체와 가장 먼 물체의 시차 ----
+  fpsCount++; fpsTimer += dt;
+  if (fpsTimer >= 0.5) { fps = Math.round(fpsCount / fpsTimer); fpsCount = 0; fpsTimer = 0; }
+  const pa = W / H;
+  let nearest = null, farthest = null, dn = 1e9, df = -1e9;
+  for (const o of objects) {
+    const c = [o.pos[0], o.pos[1] + (o.mesh === "column" ? 1.6 : o.mesh === "cube" ? 0.6 : 0), o.pos[2]];
+    const d = vdot(vsub(c, frame.C), frame.F);                    // 시선 방향 거리
+    if (d < dn) { dn = d; nearest = c; }
+    if (d > df) { df = d; farthest = c; }
+  }
+  const pn = parallaxPercent(frame, pa, base, nearest), pf = parallaxPercent(frame, pa, base, farthest);
+  const sgn = (v) => (v > 0 ? "+" : "") + v.toFixed(2);
+  infoEl.textContent =
+    "수렴 거리: " + base.conv.toFixed(1) + "  /  IPD: " + base.ipd.toFixed(2) + "\n" +
+    "가장 가까운 물체 시차: " + sgn(pn) + "% (거리 " + dn.toFixed(1) + ")\n" +
+    "가장 먼 물체 시차: " + sgn(pf) + "% (거리 " + df.toFixed(1) + ")\n" +
+    "(화면 너비 대비, 음수는 화면 앞으로 튀어나옴)\n" +
+    "그리기 호출 수: " + drawCalls + "  /  FPS: " + fps;
+
+  requestAnimationFrame(drawFrame);
+}
+
+requestAnimationFrame(drawFrame);
+</script>
+</body>
+</html>
